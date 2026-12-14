@@ -1,5 +1,5 @@
 import pg from "pg";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 
 const { Pool } = pg;
 const pool = new Pool({
@@ -8,13 +8,48 @@ const pool = new Pool({
 });
 
 try {
-  const sql = await readFile("migrations/001_initial.sql", "utf8");
-  await pool.query(sql);
-  await pool.query(
-    "INSERT INTO schema_migrations(version) VALUES($1) ON CONFLICT DO NOTHING",
-    ["001_initial"]
-  );
-  console.log("Database migration completed.");
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version TEXT PRIMARY KEY,
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+
+  const files = (await readdir("migrations"))
+    .filter((file) => file.endsWith(".sql"))
+    .sort();
+
+  for (const file of files) {
+    const version = file.replace(/\.sql$/, "");
+    const existing = await pool.query(
+      "SELECT 1 FROM schema_migrations WHERE version = $1",
+      [version]
+    );
+
+    if (existing.rowCount) {
+      console.log(`Skipping ${version}; already applied.`);
+      continue;
+    }
+
+    const sql = await readFile(`migrations/${file}`, "utf8");
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(sql);
+      await client.query(
+        "INSERT INTO schema_migrations(version) VALUES($1)",
+        [version]
+      );
+      await client.query("COMMIT");
+      console.log(`Applied ${version}.`);
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+  console.log("Database migrations completed.");
 } catch (error) {
   console.error("Migration failed:", error);
   process.exitCode = 1;
